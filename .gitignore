@@ -2,3 +2,5 @@
 node_modules/
 support-state.json
 support-state.json.tmp
+users.json
+users.json.tmp

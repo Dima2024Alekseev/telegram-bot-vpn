@@ -18,6 +18,8 @@
     "ignore": [
       "support-state.json",
       "support-state.json.tmp",
+      "users.json",
+      "users.json.tmp",
       ".env"
     ]
   }
