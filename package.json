@@ -8,6 +8,17 @@
   },
   "scripts": {
     "start": "node main.js",
+    "dev": "nodemon main.js",
     "test": "node --test"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.11"
+  },
+  "nodemonConfig": {
+    "ignore": [
+      "support-state.json",
+      "support-state.json.tmp",
+      ".env"
+    ]
   }
 }

@@ -1,2 +1,4 @@
 .env
 node_modules/
+support-state.json
+support-state.json.tmp
