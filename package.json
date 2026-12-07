@@ -1,0 +1,13 @@
+{
+  "name": "vpn-telegram-bot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Starter Telegram bot for a VPN service",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node main.js",
+    "test": "node --test"
+  }
+}
