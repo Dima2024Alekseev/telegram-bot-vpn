@@ -7,8 +7,8 @@
     "node": ">=20"
   },
   "scripts": {
-    "start": "node main.js",
-    "dev": "nodemon main.js",
+    "start": "node src/index.js",
+    "dev": "nodemon src/index.js",
     "test": "node --test"
   },
   "devDependencies": {
@@ -20,6 +20,8 @@
       "support-state.json.tmp",
       "users.json",
       "users.json.tmp",
+      "reviews.json",
+      "reviews.json.tmp",
       ".env"
     ]
   }
