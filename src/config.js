@@ -4,9 +4,15 @@ const path = require("node:path");
 const API_BASE_URL = "https://api.telegram.org";
 const POLL_RETRY_DELAY_MS = 3000;
 const BROADCAST_DELAY_MS = 40;
-const SUPPORT_STATE_PATH = path.join(__dirname, "..", "support-state.json");
-const USERS_PATH = path.join(__dirname, "..", "users.json");
-const REVIEWS_PATH = path.join(__dirname, "..", "reviews.json");
+const DATA_DIRECTORY = path.join(__dirname, "..");
+const DATABASE_PATH = path.join(DATA_DIRECTORY, "bot.sqlite");
+const BACKUPS_PATH = path.join(DATA_DIRECTORY, "backups");
+const LEGACY_SUPPORT_STATE_PATH = path.join(DATA_DIRECTORY, "support-state.json");
+const LEGACY_USERS_PATH = path.join(DATA_DIRECTORY, "users.json");
+const LEGACY_REVIEWS_PATH = path.join(DATA_DIRECTORY, "reviews.json");
+const SUPPORT_STATE_PATH = DATABASE_PATH;
+const USERS_PATH = DATABASE_PATH;
+const REVIEWS_PATH = DATABASE_PATH;
 const USERS_PER_PAGE = 10;
 const REVIEWS_PER_PAGE = 5;
 const TRIAL_DURATION_MS = 60 * 60 * 1000;
@@ -97,7 +103,13 @@ function getPaymentUrl(plan) {
 
 module.exports = {
   API_BASE_URL,
+  BACKUPS_PATH,
   BROADCAST_DELAY_MS,
+  DATABASE_PATH,
+  DATA_DIRECTORY,
+  LEGACY_REVIEWS_PATH,
+  LEGACY_SUPPORT_STATE_PATH,
+  LEGACY_USERS_PATH,
   POLL_RETRY_DELAY_MS,
   REVIEWS_PATH,
   REVIEWS_PER_PAGE,

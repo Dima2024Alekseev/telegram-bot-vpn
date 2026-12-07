@@ -6,3 +6,8 @@ users.json
 users.json.tmp
 reviews.json
 reviews.json.tmp
+bot.sqlite
+bot.sqlite-shm
+bot.sqlite-wal
+bot.sqlite-journal
+backups/

@@ -9,6 +9,7 @@ const {
   formatReviewList,
   createReviewsXlsx,
   createUsersXlsx,
+  backupDatabase,
   getPaymentUrl,
   isTrialActive,
   VPN_PLANS,
@@ -18,8 +19,12 @@ const {
   loadSupportState,
   loadUsers,
   loadReviews,
+  migrateLegacyJson,
   parseAdminIds,
   sendDocument,
+  saveSupportState,
+  saveUsers,
+  saveReviews,
 } = require("../main");
 
 test("start command returns the main menu", () => {
@@ -92,6 +97,10 @@ test("selecting a tariff returns its configured HTTPS payment link", async (t) =
     new Set(["111111", "222222"]),
     { routes: new Map(), supportChatIds: new Set(), pendingBroadcasts: new Map() },
     statePath,
+    new Map(),
+    statePath,
+    [],
+    statePath,
   );
 
   assert.match(calls[0].text, /24 часа.*50 рублей/);
@@ -152,6 +161,10 @@ test("selecting a tariff without a payment link tells the user to contact suppor
     },
     new Set(["111111", "222222"]),
     { routes: new Map(), supportChatIds: new Set(), pendingBroadcasts: new Map() },
+    statePath,
+    new Map(),
+    statePath,
+    [],
     statePath,
   );
 
@@ -917,6 +930,112 @@ test("broadcast waits for admin confirmation and copies content to registered us
   assert.match(calls.at(-1).payload.text, /Доставлено: 2 из 2/);
   assert.equal(formatUserList(users, 1, true).total, 2);
   assert.match(formatUserList(users, 1, true).text, /бот заблокирован/i);
+});
+
+test("legacy JSON data migrates once into the SQLite database without deleting source files", (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "vpn-migration-test-"));
+  const databasePath = path.join(directory, "bot.sqlite");
+  const supportPath = path.join(directory, "support-state.json");
+  const usersPath = path.join(directory, "users.json");
+  const reviewsPath = path.join(directory, "reviews.json");
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+
+  const legacyState = {
+    routes: [["111111:10", "123456"]],
+    supportChatIds: ["123456"],
+    pendingReviews: ["123456"],
+    pendingBroadcasts: [["111111", { phase: "confirm" }]],
+    adminViews: [["111111", { viewType: "reviews", page: 2 }]],
+  };
+  const legacyUsers = [{
+    id: "123456",
+    chatId: "123456",
+    username: "test_user",
+    firstName: "Test",
+    lastName: "User",
+    firstSeenAt: "2026-01-01T00:00:00.000Z",
+    lastSeenAt: "2026-01-02T00:00:00.000Z",
+    subscriptionActive: true,
+    subscriptionUpdatedAt: "2026-01-02T00:00:00.000Z",
+    trialStartedAt: "2026-01-03T00:00:00.000Z",
+    trialExpiresAt: "2026-01-03T01:00:00.000Z",
+    blocked: false,
+  }];
+  const legacyReviews = [{
+    userId: "123456",
+    username: "test_user",
+    name: "Test User",
+    text: "Отличный сервис",
+    contentType: "сообщение",
+    createdAt: "2026-01-04T00:00:00.000Z",
+  }];
+  fs.writeFileSync(supportPath, JSON.stringify(legacyState));
+  fs.writeFileSync(usersPath, JSON.stringify(legacyUsers));
+  fs.writeFileSync(reviewsPath, JSON.stringify(legacyReviews));
+
+  migrateLegacyJson(databasePath, {
+    supportState: supportPath,
+    users: usersPath,
+    reviews: reviewsPath,
+  });
+
+  assert.equal(loadUsers(databasePath).get("123456").subscriptionActive, true);
+  assert.equal(loadUsers(databasePath).get("123456").trialExpiresAt, legacyUsers[0].trialExpiresAt);
+  assert.deepEqual(loadReviews(databasePath), legacyReviews);
+  assert.deepEqual([...loadSupportState(databasePath).routes], legacyState.routes);
+  assert.deepEqual([...loadSupportState(databasePath).supportChatIds], legacyState.supportChatIds);
+  assert.equal(fs.existsSync(supportPath), true);
+  assert.equal(fs.existsSync(usersPath), true);
+  assert.equal(fs.existsSync(reviewsPath), true);
+
+  fs.writeFileSync(usersPath, "invalid JSON after successful import");
+  assert.doesNotThrow(() => migrateLegacyJson(databasePath, {
+    supportState: supportPath,
+    users: usersPath,
+    reviews: reviewsPath,
+  }));
+  assert.equal(loadReviews(databasePath).length, 1);
+});
+
+test("SQLite database backup can be restored and retains stored records", async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "vpn-backup-test-"));
+  const databasePath = path.join(directory, "bot.sqlite");
+  const backupDirectory = path.join(directory, "backups");
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+
+  const users = new Map([["123456", {
+    id: "123456",
+    chatId: "123456",
+    firstName: "Test",
+    lastName: "",
+    username: "",
+    firstSeenAt: "2026-01-01T00:00:00.000Z",
+    lastSeenAt: "2026-01-01T00:00:00.000Z",
+    subscriptionActive: false,
+    blocked: false,
+  }]]);
+  saveUsers(users, databasePath);
+  saveReviews([{
+    userId: "123456",
+    name: "Test",
+    username: "",
+    text: "Backup test",
+    contentType: "сообщение",
+    createdAt: "2026-01-01T00:00:00.000Z",
+  }], databasePath);
+  saveSupportState({
+    routes: new Map(),
+    supportChatIds: new Set(["123456"]),
+    pendingReviews: new Set(),
+    pendingBroadcasts: new Map(),
+    adminViews: new Map(),
+  }, databasePath);
+
+  const backupPath = await backupDatabase(databasePath, backupDirectory);
+  assert.equal(path.dirname(backupPath), backupDirectory);
+  assert.equal(loadUsers(backupPath).get("123456").firstName, "Test");
+  assert.equal(loadReviews(backupPath)[0].text, "Backup test");
+  assert.deepEqual([...loadSupportState(backupPath).supportChatIds], ["123456"]);
 });
 
 test("loads .env values without overwriting existing environment variables", (t) => {

@@ -4,11 +4,12 @@
   "private": true,
   "description": "Starter Telegram bot for a VPN service",
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "scripts": {
     "start": "node src/index.js",
     "dev": "nodemon src/index.js",
+    "backup": "node src/backup.js",
     "test": "node --test"
   },
   "devDependencies": {
@@ -22,10 +23,16 @@
       "users.json.tmp",
       "reviews.json",
       "reviews.json.tmp",
+      "bot.sqlite",
+      "bot.sqlite-shm",
+      "bot.sqlite-wal",
+      "backups/**",
+      "bot.sqlite-journal",
       ".env"
     ]
   },
   "dependencies": {
+    "better-sqlite3": "^13.2.0",
     "fflate": "^0.8.4"
   }
 }

@@ -1,11 +1,14 @@
 const {
   POLL_RETRY_DELAY_MS,
-  REVIEWS_PATH,
-  SUPPORT_STATE_PATH,
-  USERS_PATH,
+  DATABASE_PATH,
   parseAdminIds,
 } = require("./config");
-const { loadReviews, loadSupportState, loadUsers } = require("./storage");
+const {
+  loadReviews,
+  loadSupportState,
+  loadUsers,
+  migrateLegacyJson,
+} = require("./storage");
 const { telegramRequest } = require("./telegram");
 const { handleUpdate } = require("./handler");
 const { delay } = require("./broadcast");
@@ -16,6 +19,7 @@ async function startBot() {
     throw new Error("Set the TELEGRAM_BOT_TOKEN environment variable before starting the bot.");
   }
   const adminIds = parseAdminIds();
+  migrateLegacyJson();
   const state = loadSupportState();
   const users = loadUsers();
   const reviews = loadReviews();
@@ -39,10 +43,11 @@ async function startBot() {
             update,
             adminIds,
             state,
-            SUPPORT_STATE_PATH,
+            DATABASE_PATH,
             users,
-            USERS_PATH,
+            DATABASE_PATH,
             reviews,
+            DATABASE_PATH,
           );
         } catch (error) {
           console.error(`Failed to handle Telegram update ${update.update_id}:`, error.message);
