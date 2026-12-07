@@ -5,8 +5,9 @@ const telegram = require("./src/telegram");
 const broadcast = require("./src/broadcast");
 const handler = require("./src/handler");
 const bot = require("./src/bot");
+const reports = require("./src/reports");
 
-module.exports = Object.assign({}, config, ui, storage, telegram, broadcast, handler, bot);
+module.exports = Object.assign({}, config, ui, storage, telegram, broadcast, handler, bot, reports);
 
 if (require.main === module) {
   bot.startBot().catch((error) => {

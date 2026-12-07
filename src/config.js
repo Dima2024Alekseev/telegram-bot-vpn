@@ -9,6 +9,13 @@ const USERS_PATH = path.join(__dirname, "..", "users.json");
 const REVIEWS_PATH = path.join(__dirname, "..", "reviews.json");
 const USERS_PER_PAGE = 10;
 const REVIEWS_PER_PAGE = 5;
+const TRIAL_DURATION_MS = 60 * 60 * 1000;
+const VPN_PLANS = [
+  { id: "24h", title: "24 часа", price: 50, label: "⏱ 24 часа — 50 ₽", paymentEnv: "PAYMENT_URL_24_HOURS" },
+  { id: "7d", title: "7 дней", price: 100, label: "📅 7 дней — 100 ₽", paymentEnv: "PAYMENT_URL_7_DAYS" },
+  { id: "1m", title: "1 месяц", price: 150, label: "🗓 1 месяц — 150 ₽", paymentEnv: "PAYMENT_URL_1_MONTH" },
+  { id: "3m", title: "3 месяца", price: 300, label: "🌟 3 месяца — 300 ₽", paymentEnv: "PAYMENT_URL_3_MONTHS" },
+];
 
 function loadEnvFile(filePath = path.join(__dirname, "..", ".env")) {
   let contents;
@@ -70,6 +77,24 @@ function parseAdminIds(value = process.env.ADMIN_IDS) {
   return new Set(ids);
 }
 
+function getPaymentUrl(plan) {
+  const value = (process.env[plan.paymentEnv] || "").trim();
+  if (!value) {
+    return "";
+  }
+
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error(`${plan.paymentEnv} must be a valid HTTPS payment URL.`);
+  }
+  if (url.protocol !== "https:") {
+    throw new Error(`${plan.paymentEnv} must use HTTPS.`);
+  }
+  return url.toString();
+}
+
 module.exports = {
   API_BASE_URL,
   BROADCAST_DELAY_MS,
@@ -77,8 +102,11 @@ module.exports = {
   REVIEWS_PATH,
   REVIEWS_PER_PAGE,
   SUPPORT_STATE_PATH,
+  TRIAL_DURATION_MS,
   USERS_PATH,
   USERS_PER_PAGE,
+  VPN_PLANS,
+  getPaymentUrl,
   loadEnvFile,
   parseAdminIds,
 };

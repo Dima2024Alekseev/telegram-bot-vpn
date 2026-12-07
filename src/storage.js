@@ -78,6 +78,8 @@ function registerUser(users, message) {
     lastSeenAt: new Date().toISOString(),
     subscriptionActive: existing?.subscriptionActive === true,
     subscriptionUpdatedAt: existing?.subscriptionUpdatedAt || null,
+    trialStartedAt: existing?.trialStartedAt || null,
+    trialExpiresAt: existing?.trialExpiresAt || null,
     blocked: false,
   });
 }

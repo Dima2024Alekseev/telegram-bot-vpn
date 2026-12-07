@@ -1,19 +1,31 @@
-const { REVIEWS_PATH, SUPPORT_STATE_PATH, USERS_PATH } = require("./config");
+const {
+  REVIEWS_PATH,
+  SUPPORT_STATE_PATH,
+  TRIAL_DURATION_MS,
+  USERS_PATH,
+  getPaymentUrl,
+} = require("./config");
 const {
   adminKeyboard,
   broadcastKeyboard,
+  exportReportsKeyboard,
+  findPlanByButtonText,
   formatReviewList,
   formatUserList,
   getReply,
   getReviewContentType,
+  isTrialActive,
   mainKeyboard,
+  normalizeButtonText,
+  paymentKeyboard,
   parsePage,
   setSubscription,
   userListKeyboard,
 } = require("./ui");
 const { saveReviews, saveSupportState, registerUser, saveUsers } = require("./storage");
-const { telegramRequest, sendReply } = require("./telegram");
+const { sendDocument, telegramRequest, sendReply } = require("./telegram");
 const { broadcastMessage } = require("./broadcast");
+const { createReviewsXlsx, createUsersXlsx } = require("./reports");
 
 async function handleUpdate(
   token,
@@ -39,7 +51,7 @@ async function handleUpdate(
   const chatId = message.chat.id;
   const isAdmin = adminIds.has(senderId);
   const text = message.text || "";
-  const normalizedText = text.trim().toLowerCase();
+  const normalizedText = normalizeButtonText(text);
 
   if (!isAdmin) {
     registerUser(users, message);
@@ -72,6 +84,62 @@ async function handleUpdate(
     await sendReply(token, chatId, {
       text: "Вы вышли из режима поддержки.",
       reply_markup: isAdmin ? adminKeyboard() : mainKeyboard(false),
+    });
+    return;
+  }
+
+  if (!isAdmin && normalizedText === "назад") {
+    state.supportChatIds.delete(String(chatId));
+    state.pendingReviews.delete(String(chatId));
+    saveSupportState(state, statePath);
+    await sendReply(token, chatId, {
+      text: "Главное меню.",
+      reply_markup: mainKeyboard(false),
+    });
+    return;
+  }
+
+  const selectedPlan = isAdmin ? undefined : findPlanByButtonText(text);
+  if (selectedPlan) {
+    state.supportChatIds.delete(String(chatId));
+    state.pendingReviews.delete(String(chatId));
+    saveSupportState(state, statePath);
+    const paymentUrl = getPaymentUrl(selectedPlan);
+    await sendReply(token, chatId, paymentUrl
+      ? {
+          text: `Вы выбрали тариф «${selectedPlan.title}» за ${selectedPlan.price} рублей.`,
+          reply_markup: paymentKeyboard(paymentUrl),
+        }
+      : {
+          text: `Вы выбрали тариф «${selectedPlan.title}» за ${selectedPlan.price} рублей, но ссылка на оплату пока не настроена. Напишите в поддержку.`,
+          reply_markup: mainKeyboard(false),
+        });
+    return;
+  }
+
+  if (!isAdmin && normalizedText === "пробный период — 1 час") {
+    const user = users.get(senderId);
+    if (user.trialStartedAt) {
+      const active = isTrialActive(user);
+      await sendReply(token, chatId, {
+        text: active
+          ? `Пробный период уже активирован и действует до ${new Date(user.trialExpiresAt).toLocaleString("ru-RU")}.`
+          : "Пробный период уже был использован. Он доступен один раз на пользователя.",
+        reply_markup: mainKeyboard(false),
+      });
+      return;
+    }
+
+    const startedAt = new Date();
+    user.trialStartedAt = startedAt.toISOString();
+    user.trialExpiresAt = new Date(startedAt.getTime() + TRIAL_DURATION_MS).toISOString();
+    saveUsers(users, usersPath);
+    state.supportChatIds.delete(String(chatId));
+    state.pendingReviews.delete(String(chatId));
+    saveSupportState(state, statePath);
+    await sendReply(token, chatId, {
+      text: `Пробный период на 1 час активирован до ${new Date(user.trialExpiresAt).toLocaleString("ru-RU")}.\n\nАвтоматическая выдача VPN-конфигурации пока не подключена. Напишите в поддержку, чтобы получить данные для подключения.`,
+      reply_markup: mainKeyboard(false),
     });
     return;
   }
@@ -133,7 +201,7 @@ async function handleUpdate(
     state.pendingBroadcasts.delete(senderId);
     saveSupportState(state, statePath);
     await sendReply(token, chatId, {
-      text: "Главное меню.",
+      text: "Панель администратора.",
       reply_markup: mainKeyboard(true),
     });
     return;
@@ -146,6 +214,50 @@ async function handleUpdate(
       text: "Панель администратора.",
       reply_markup: adminKeyboard(),
     });
+    return;
+  }
+
+  if (isAdmin && ["выгрузить отчёты", "выгрузить отчеты"].includes(normalizedText)) {
+    state.adminViews.set(senderId, { viewType: "exports" });
+    saveSupportState(state, statePath);
+    await sendReply(token, chatId, {
+      text: "Выберите, какой отчёт выгрузить.",
+      reply_markup: exportReportsKeyboard(),
+    });
+    return;
+  }
+
+  if (isAdmin && ["выгрузить пользователей", "/export_users"].includes(normalizedText)) {
+    try {
+      await sendDocument(token, chatId, "users.xlsx", createUsersXlsx(users));
+      await sendReply(token, chatId, {
+        text: `Отчёт по пользователям отправлен. Записей: ${users.size}.`,
+        reply_markup: exportReportsKeyboard(),
+      });
+    } catch (error) {
+      console.error("Failed to export users report:", error.message);
+      await sendReply(token, chatId, {
+        text: "Не удалось сформировать или отправить отчёт по пользователям. Попробуйте позже.",
+        reply_markup: exportReportsKeyboard(),
+      });
+    }
+    return;
+  }
+
+  if (isAdmin && ["выгрузить отзывы", "/export_reviews"].includes(normalizedText)) {
+    try {
+      await sendDocument(token, chatId, "reviews.xlsx", createReviewsXlsx(reviews));
+      await sendReply(token, chatId, {
+        text: `Отчёт по отзывам отправлен. Записей: ${reviews.length}.`,
+        reply_markup: exportReportsKeyboard(),
+      });
+    } catch (error) {
+      console.error("Failed to export reviews report:", error.message);
+      await sendReply(token, chatId, {
+        text: "Не удалось сформировать или отправить отчёт по отзывам. Попробуйте позже.",
+        reply_markup: exportReportsKeyboard(),
+      });
+    }
     return;
   }
 
@@ -258,7 +370,7 @@ async function handleUpdate(
     return;
   }
 
-  if (isAdmin && ["⬅️ предыдущая", "следующая ➡️"].includes(normalizedText)) {
+  if (isAdmin && ["предыдущая", "следующая"].includes(normalizedText)) {
     const currentView = state.adminViews.get(senderId);
     if (!currentView) {
       await sendReply(token, chatId, {
@@ -268,7 +380,7 @@ async function handleUpdate(
       return;
     }
 
-    const direction = normalizedText === "следующая ➡️" ? 1 : -1;
+    const direction = normalizedText === "следующая" ? 1 : -1;
     const result = currentView.viewType === "reviews"
       ? formatReviewList(reviews, currentView.page + direction)
       : formatUserList(users, currentView.page + direction, currentView.activeOnly);

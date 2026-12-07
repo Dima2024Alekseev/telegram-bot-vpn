@@ -32,4 +32,35 @@ async function sendReply(token, chatId, reply) {
   await telegramRequest(token, "sendMessage", payload);
 }
 
-module.exports = { sendReply, telegramRequest };
+async function sendDocument(token, chatId, filename, content) {
+  const form = new FormData();
+  form.append("chat_id", String(chatId));
+  const contentType = filename.endsWith(".xlsx")
+    ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    : "text/csv;charset=utf-8";
+  form.append(
+    "document",
+    new Blob([content], { type: contentType }),
+    filename,
+  );
+
+  const response = await fetch(`${API_BASE_URL}/bot${token}/sendDocument`, {
+    method: "POST",
+    body: form,
+  });
+
+  let result;
+  try {
+    result = await response.json();
+  } catch {
+    throw new Error(`Telegram API sendDocument returned an invalid response (HTTP ${response.status}).`);
+  }
+
+  if (!response.ok || !result.ok) {
+    throw new Error(`Telegram API sendDocument failed: ${result.description || `HTTP ${response.status}`}`);
+  }
+
+  return result.result;
+}
+
+module.exports = { sendDocument, sendReply, telegramRequest };

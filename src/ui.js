@@ -1,18 +1,19 @@
-const { REVIEWS_PER_PAGE, USERS_PER_PAGE } = require("./config");
+const { REVIEWS_PER_PAGE, USERS_PER_PAGE, VPN_PLANS } = require("./config");
 
 function mainKeyboard(isAdmin = false) {
-  const keyboard = [
-    [{ text: "Тарифы" }],
-    [{ text: "Подключить VPN" }],
-    [{ text: "Поддержка" }],
-    [{ text: "Оставить отзыв" }],
-  ];
   if (isAdmin) {
-    keyboard.push([{ text: "Панель администратора" }]);
+    return adminKeyboard();
   }
 
+  const buttons = [
+    "💳 Тарифы",
+    "🔐 Подключить VPN",
+    "💬 Поддержка",
+    "⭐ Оставить отзыв",
+    "🎁 Пробный период — 1 час",
+  ];
   return {
-    keyboard,
+    keyboard: buttonRows(buttons),
     resize_keyboard: true,
     is_persistent: true,
   };
@@ -20,27 +21,66 @@ function mainKeyboard(isAdmin = false) {
 
 function adminKeyboard() {
   return {
+    keyboard: buttonRows([
+      "📣 Массовая рассылка",
+      "👥 Список пользователей",
+      "✅ Активные подписки",
+      "⭐ Отзывы",
+      "📊 Выгрузить отчёты",
+    ]),
+    resize_keyboard: true,
+    is_persistent: true,
+  };
+}
+
+function exportReportsKeyboard() {
+  return {
     keyboard: [
-      [{ text: "Массовая рассылка" }],
-      [{ text: "Список пользователей" }],
-      [{ text: "Активные подписки" }],
-      [{ text: "Отзывы" }],
-      [{ text: "Назад" }],
+      [{ text: "👥 Выгрузить пользователей" }, { text: "⭐ Выгрузить отзывы" }],
+      [{ text: "↩️ В меню админа" }],
     ],
     resize_keyboard: true,
     is_persistent: true,
   };
 }
 
+function tariffsKeyboard() {
+  return {
+    keyboard: [
+      [{ text: VPN_PLANS[0].label }, { text: VPN_PLANS[1].label }],
+      [{ text: VPN_PLANS[2].label }, { text: VPN_PLANS[3].label }],
+      [{ text: "↩️ Назад" }],
+    ],
+    resize_keyboard: true,
+    is_persistent: true,
+  };
+}
+
+function paymentKeyboard(paymentUrl) {
+  return {
+    inline_keyboard: [[{ text: "💳 Перейти к оплате", url: paymentUrl }]],
+  };
+}
+
+function buttonRows(labels) {
+  const rows = [];
+  for (let index = 0; index < labels.length; index += 2) {
+    rows.push(labels.slice(index, index + 2).map((text) => ({ text })));
+  }
+  return rows;
+}
+
 function getReply(text, isAdmin = false) {
-  const normalizedText = text.trim().toLowerCase();
+  const normalizedText = normalizeButtonText(text);
   const command = normalizedText.split(/\s+/, 1)[0].split("@", 1)[0];
   const selection = command.startsWith("/") ? command : normalizedText;
 
   switch (selection) {
     case "/start":
       return {
-        text: "Здравствуйте! Это бот VPN-сервиса. Выберите нужный раздел:",
+        text: isAdmin
+          ? "Панель администратора. Выберите нужное действие:"
+          : "Здравствуйте! Это бот VPN-сервиса. Выберите нужный раздел:",
         reply_markup: mainKeyboard(isAdmin),
       };
     case "/help":
@@ -52,20 +92,20 @@ function getReply(text, isAdmin = false) {
     case "панель администратора":
       return {
         text: isAdmin
-          ? "Панель администратора.\nВыберите массовую рассылку, список пользователей, активные подписки или отзывы. Для возврата в главное меню нажмите «Назад».\nДля ответа в поддержку используйте Reply на сообщении пользователя."
+          ? "Панель администратора.\nВыберите массовую рассылку, список пользователей, активные подписки, отзывы или выгрузку отчётов. Для возврата к панели отправьте /admin.\nДля ответа в поддержку используйте Reply на сообщении пользователя."
           : "У вас нет доступа к панели администратора.",
         reply_markup: isAdmin ? adminKeyboard() : mainKeyboard(false),
       };
     case "назад":
       return {
-        text: "Главное меню.",
+        text: isAdmin ? "Панель администратора." : "Главное меню.",
         reply_markup: mainKeyboard(isAdmin),
       };
     case "/plans":
     case "тарифы":
       return {
-        text: "Тарифы пока не настроены. Актуальные условия можно уточнить в поддержке. Нажмите «Поддержка», чтобы написать администраторам.",
-        reply_markup: mainKeyboard(isAdmin),
+        text: "💳 Выберите тариф VPN:",
+        reply_markup: tariffsKeyboard(),
       };
     case "/connect":
     case "подключить vpn":
@@ -91,6 +131,15 @@ function getReply(text, isAdmin = false) {
         reply_markup: mainKeyboard(isAdmin),
       };
   }
+}
+
+function findPlanByButtonText(text) {
+  const normalizedText = normalizeButtonText(text);
+  return VPN_PLANS.find((plan) => normalizeButtonText(plan.label) === normalizedText);
+}
+
+function normalizeButtonText(text) {
+  return String(text).replace(/\p{Extended_Pictographic}|\uFE0F/gu, "").trim().toLowerCase();
 }
 
 function cleanUserText(value, maxLength = 60) {
@@ -128,18 +177,29 @@ function setSubscription(users, userId, active) {
   return true;
 }
 
+function isTrialActive(user, now = Date.now()) {
+  const expiresAt = Date.parse(user.trialExpiresAt || "");
+  return Number.isFinite(expiresAt) && expiresAt > now;
+}
+
 function formatUserList(users, page = 1, activeOnly = false) {
   const matchingUsers = [...users.values()]
-    .filter((user) => !activeOnly || user.subscriptionActive)
+    .filter((user) => !activeOnly || user.subscriptionActive || isTrialActive(user))
     .sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt));
   const pageCount = Math.max(1, Math.ceil(matchingUsers.length / USERS_PER_PAGE));
   const safePage = Math.min(Math.max(1, page), pageCount);
   const pageUsers = matchingUsers.slice((safePage - 1) * USERS_PER_PAGE, safePage * USERS_PER_PAGE);
-  const heading = activeOnly ? "Пользователи с активной подпиской" : "Пользователи бота";
+  const heading = activeOnly
+    ? "Пользователи с активной подпиской или пробным периодом"
+    : "Пользователи бота";
   const lines = pageUsers.map((user, index) => {
     const name = escapeHtml(cleanUserText([user.firstName, user.lastName].filter(Boolean).join(" "), 32) || "Без имени");
     const username = user.username ? `@${escapeHtml(cleanUserText(user.username, 24))}` : "не указан";
-    const subscription = user.subscriptionActive ? "✅ Активна" : "❌ Не активна";
+    const subscription = user.subscriptionActive
+      ? "✅ Активна"
+      : isTrialActive(user)
+        ? `🎁 Пробный период до ${escapeHtml(new Date(user.trialExpiresAt).toLocaleString("ru-RU"))}`
+        : "❌ Не активна";
     const contactStatus = user.blocked ? "\n   └ Бот заблокирован" : "";
     return `<b>${(safePage - 1) * USERS_PER_PAGE + index + 1}. ${name}</b>\n   ├ ${username}\n   ├ ID: <code>${escapeHtml(user.id)}</code>\n   └ Подписка: ${subscription}${contactStatus}`;
   });
@@ -199,14 +259,14 @@ function userListKeyboard(page, pageCount) {
   if (controls.length) {
     keyboard.push(controls);
   }
-  keyboard.push([{ text: "В меню админа" }]);
+  keyboard.push([{ text: "↩️ В меню админа" }]);
   return { keyboard, resize_keyboard: true, is_persistent: true };
 }
 
 function broadcastKeyboard() {
   return {
     keyboard: [
-      [{ text: "Подтвердить рассылку" }, { text: "Отмена" }],
+      [{ text: "✅ Подтвердить рассылку" }, { text: "❌ Отмена" }],
     ],
     resize_keyboard: true,
     is_persistent: true,
@@ -214,7 +274,7 @@ function broadcastKeyboard() {
 }
 
 function parsePage(text) {
-  const normalizedText = text.trim().toLowerCase();
+  const normalizedText = normalizeButtonText(text);
   if (
     normalizedText === "список пользователей"
     || normalizedText === "активные подписки"
@@ -232,12 +292,18 @@ function parsePage(text) {
 module.exports = {
   adminKeyboard,
   broadcastKeyboard,
+  exportReportsKeyboard,
   formatReviewList,
   formatUserList,
+  findPlanByButtonText,
   getReply,
   getReviewContentType,
+  isTrialActive,
   mainKeyboard,
+  normalizeButtonText,
+  paymentKeyboard,
   parsePage,
   setSubscription,
+  tariffsKeyboard,
   userListKeyboard,
 };
