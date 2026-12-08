@@ -28,6 +28,9 @@ const SCHEMA = `
     subscription_updated_at TEXT,
     trial_started_at TEXT,
     trial_expires_at TEXT,
+    trial_expiry_notified_at TEXT,
+    vpn_client_id TEXT,
+    vpn_subscription_url TEXT,
     blocked INTEGER NOT NULL DEFAULT 0
   );
   CREATE TABLE IF NOT EXISTS reviews (
@@ -47,15 +50,23 @@ const SCHEMA = `
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS trial_claims (
+    user_id TEXT PRIMARY KEY,
+    claimed_at TEXT NOT NULL
+  );
 `;
 
 const UPSERT_USER = `
   INSERT INTO users (
     id, chat_id, username, first_name, last_name, first_seen_at, last_seen_at,
-    subscription_active, subscription_updated_at, trial_started_at, trial_expires_at, blocked
+    subscription_active, subscription_updated_at, trial_started_at, trial_expires_at,
+    trial_expiry_notified_at,
+    vpn_client_id, vpn_subscription_url, blocked
   ) VALUES (
     @id, @chatId, @username, @firstName, @lastName, @firstSeenAt, @lastSeenAt,
-    @subscriptionActive, @subscriptionUpdatedAt, @trialStartedAt, @trialExpiresAt, @blocked
+    @subscriptionActive, @subscriptionUpdatedAt, @trialStartedAt, @trialExpiresAt,
+    @trialExpiryNotifiedAt,
+    @vpnClientId, @vpnSubscriptionUrl, @blocked
   )
   ON CONFLICT(id) DO UPDATE SET
     chat_id = excluded.chat_id,
@@ -68,6 +79,9 @@ const UPSERT_USER = `
     subscription_updated_at = excluded.subscription_updated_at,
     trial_started_at = excluded.trial_started_at,
     trial_expires_at = excluded.trial_expires_at,
+    trial_expiry_notified_at = excluded.trial_expiry_notified_at,
+    vpn_client_id = excluded.vpn_client_id,
+    vpn_subscription_url = excluded.vpn_subscription_url,
     blocked = excluded.blocked
 `;
 
@@ -75,6 +89,20 @@ function openDatabase(filePath = DATABASE_PATH) {
   const database = new Database(filePath);
   database.exec(SCHEMA);
   try {
+    const userColumns = new Set(database.prepare("PRAGMA table_info(users)").all().map((column) => column.name));
+    if (!userColumns.has("vpn_client_id")) {
+      database.exec("ALTER TABLE users ADD COLUMN vpn_client_id TEXT");
+    }
+    if (!userColumns.has("vpn_subscription_url")) {
+      database.exec("ALTER TABLE users ADD COLUMN vpn_subscription_url TEXT");
+    }
+    if (!userColumns.has("trial_expiry_notified_at")) {
+      database.exec("ALTER TABLE users ADD COLUMN trial_expiry_notified_at TEXT");
+    }
+    database.exec(`
+      INSERT OR IGNORE INTO trial_claims (user_id, claimed_at)
+      SELECT id, trial_started_at FROM users WHERE trial_started_at IS NOT NULL
+    `);
     fs.chmodSync(filePath, 0o600);
     for (const suffix of ["-wal", "-shm"]) {
       const sidecarPath = `${filePath}${suffix}`;
@@ -257,6 +285,9 @@ function toUserRow(user) {
     subscriptionUpdatedAt: user.subscriptionUpdatedAt || null,
     trialStartedAt: user.trialStartedAt || null,
     trialExpiresAt: user.trialExpiresAt || null,
+    trialExpiryNotifiedAt: user.trialExpiryNotifiedAt || null,
+    vpnClientId: user.vpnClientId || null,
+    vpnSubscriptionUrl: user.vpnSubscriptionUrl || null,
     blocked: user.blocked === true ? 1 : 0,
   };
 }
@@ -274,6 +305,9 @@ function fromUserRow(row) {
     subscriptionUpdatedAt: row.subscription_updated_at,
     trialStartedAt: row.trial_started_at,
     trialExpiresAt: row.trial_expires_at,
+    trialExpiryNotifiedAt: row.trial_expiry_notified_at,
+    vpnClientId: row.vpn_client_id,
+    vpnSubscriptionUrl: row.vpn_subscription_url,
     blocked: row.blocked === 1,
   };
 }
@@ -300,6 +334,18 @@ function saveUsers(users, filePath = USERS_PATH) {
   });
 }
 
+function hasTrialClaim(userId, filePath = USERS_PATH) {
+  return withDatabase(filePath, (database) => Boolean(
+    database.prepare("SELECT 1 FROM trial_claims WHERE user_id = ?").get(String(userId)),
+  ));
+}
+
+function recordTrialClaim(userId, claimedAt, filePath = USERS_PATH) {
+  return withDatabase(filePath, (database) => database.prepare(`
+    INSERT OR IGNORE INTO trial_claims (user_id, claimed_at) VALUES (?, ?)
+  `).run(String(userId), claimedAt).changes === 1);
+}
+
 function registerUser(users, message) {
   const id = String(message.from.id);
   const existing = users.get(id);
@@ -315,6 +361,9 @@ function registerUser(users, message) {
     subscriptionUpdatedAt: existing?.subscriptionUpdatedAt || null,
     trialStartedAt: existing?.trialStartedAt || null,
     trialExpiresAt: existing?.trialExpiresAt || null,
+    trialExpiryNotifiedAt: existing?.trialExpiryNotifiedAt || null,
+    vpnClientId: existing?.vpnClientId || null,
+    vpnSubscriptionUrl: existing?.vpnSubscriptionUrl || null,
     blocked: false,
   });
 }
@@ -376,11 +425,13 @@ async function backupDatabase(
 
 module.exports = {
   backupDatabase,
+  hasTrialClaim,
   loadReviews,
   loadSupportState,
   loadUsers,
   migrateLegacyJson,
   registerUser,
+  recordTrialClaim,
   saveReviews,
   saveSupportState,
   saveUsers,

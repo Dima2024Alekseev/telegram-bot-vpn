@@ -10,7 +10,7 @@ const {
   migrateLegacyJson,
 } = require("./storage");
 const { telegramRequest } = require("./telegram");
-const { handleUpdate } = require("./handler");
+const { cleanupExpiredTrialUsers, handleUpdate, notifyExpiredTrials } = require("./handler");
 const { delay } = require("./broadcast");
 
 async function startBot() {
@@ -21,7 +21,7 @@ async function startBot() {
   const adminIds = parseAdminIds();
   migrateLegacyJson();
   const state = loadSupportState();
-  const users = loadUsers();
+  let users = loadUsers();
   const reviews = loadReviews();
 
   const bot = await telegramRequest(token, "getMe", {});
@@ -30,6 +30,12 @@ async function startBot() {
   let offset = 0;
   while (true) {
     try {
+      users = loadUsers();
+      await notifyExpiredTrials(token, users, DATABASE_PATH);
+      const removedUsers = cleanupExpiredTrialUsers(users, DATABASE_PATH);
+      if (removedUsers > 0) {
+        console.log(`Removed ${removedUsers} users whose trial expired more than 10 hours ago.`);
+      }
       const updates = await telegramRequest(token, "getUpdates", {
         offset,
         timeout: 30,
@@ -37,6 +43,7 @@ async function startBot() {
       });
 
       for (const update of updates) {
+        users = loadUsers();
         try {
           await handleUpdate(
             token,

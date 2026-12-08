@@ -110,7 +110,7 @@ function getReply(text, isAdmin = false) {
     case "/connect":
     case "подключить vpn":
       return {
-        text: "Автоматическая выдача VPN-конфигурации пока не подключена. Нажмите «Поддержка», чтобы узнать о подключении.",
+        text: "Активной VPN-подписки нет. Получите доступ через кнопку «Пробный период — 1 час» или обратитесь в поддержку.",
         reply_markup: mainKeyboard(isAdmin),
       };
     case "/support":

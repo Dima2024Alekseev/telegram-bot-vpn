@@ -1,10 +1,12 @@
 const {
   REVIEWS_PATH,
   SUPPORT_STATE_PATH,
+  TRIAL_ACCOUNT_RETENTION_MS,
   TRIAL_DURATION_MS,
   USERS_PATH,
   getPaymentUrl,
 } = require("./config");
+const QRCode = require("qrcode");
 const {
   adminKeyboard,
   broadcastKeyboard,
@@ -22,10 +24,37 @@ const {
   setSubscription,
   userListKeyboard,
 } = require("./ui");
-const { saveReviews, saveSupportState, registerUser, saveUsers } = require("./storage");
-const { sendDocument, telegramRequest, sendReply } = require("./telegram");
+const {
+  hasTrialClaim,
+  recordTrialClaim,
+  saveReviews,
+  saveSupportState,
+  registerUser,
+  saveUsers,
+} = require("./storage");
+const { sendDocument, sendPhoto, telegramRequest, sendReply } = require("./telegram");
 const { broadcastMessage } = require("./broadcast");
 const { createReviewsXlsx, createUsersXlsx } = require("./reports");
+const { createTrialSubscription } = require("./xui");
+
+async function sendSubscriptionDetails(token, chatId, subscriptionUrl) {
+  await sendReply(token, chatId, {
+    text: `Данную ссылку скопируйте в буфер обмена и вставьте в приложение Happ, Incy, V2toRay или Karing:\n\n${subscriptionUrl}`,
+    reply_markup: mainKeyboard(false),
+  });
+
+  try {
+    const qrCode = await QRCode.toBuffer(subscriptionUrl, {
+      type: "png",
+      errorCorrectionLevel: "M",
+      margin: 2,
+      width: 512,
+    });
+    await sendPhoto(token, chatId, "vpn-subscription-qr.png", qrCode, "QR-код ссылки подписки");
+  } catch (error) {
+    console.error("Failed to send VPN subscription QR code:", error.message);
+  }
+}
 
 async function handleUpdate(
   token,
@@ -119,28 +148,67 @@ async function handleUpdate(
 
   if (!isAdmin && normalizedText === "пробный период — 1 час") {
     const user = users.get(senderId);
-    if (user.trialStartedAt) {
+    if (user.trialStartedAt || hasTrialClaim(senderId, usersPath)) {
       const active = isTrialActive(user);
-      await sendReply(token, chatId, {
-        text: active
-          ? `Пробный период уже активирован и действует до ${new Date(user.trialExpiresAt).toLocaleString("ru-RU")}.`
-          : "Пробный период уже был использован. Он доступен один раз на пользователя.",
-        reply_markup: mainKeyboard(false),
-      });
+      if (active && user.vpnSubscriptionUrl) {
+        await sendSubscriptionDetails(token, chatId, user.vpnSubscriptionUrl);
+      } else {
+        await sendReply(token, chatId, {
+          text: user.trialStartedAt
+            ? active
+              ? `Пробный период уже активирован и действует до ${new Date(user.trialExpiresAt).toLocaleString("ru-RU")}.`
+              : `Пробный период завершился${user.trialExpiresAt ? ` ${new Date(user.trialExpiresAt).toLocaleString("ru-RU")}` : ""}. Он доступен один раз на пользователя. Чтобы продолжить пользоваться VPN, выберите тариф в разделе «Тарифы».`
+            : "Вы уже использовали пробный период. Повторно он недоступен. Чтобы подключить VPN, выберите тариф в разделе «Тарифы».",
+          reply_markup: mainKeyboard(false),
+        });
+      }
       return;
     }
 
     const startedAt = new Date();
+    const expiresAt = new Date(startedAt.getTime() + TRIAL_DURATION_MS).toISOString();
+    let subscription;
+    try {
+      subscription = await createTrialSubscription(user, expiresAt);
+    } catch (error) {
+      console.error(`Failed to provision 3x-ui trial for user ${senderId}:`, error.message);
+      await sendReply(token, chatId, {
+        text: "Не удалось выдать пробный доступ. Попробуйте позже или обратитесь в поддержку. Пробный период пока не использован.",
+        reply_markup: mainKeyboard(false),
+      });
+      return;
+    }
+    recordTrialClaim(senderId, startedAt.toISOString(), usersPath);
     user.trialStartedAt = startedAt.toISOString();
-    user.trialExpiresAt = new Date(startedAt.getTime() + TRIAL_DURATION_MS).toISOString();
+    user.trialExpiresAt = expiresAt;
+    user.trialExpiryNotifiedAt = null;
+    user.vpnClientId = subscription.clientId;
+    user.vpnSubscriptionUrl = subscription.subscriptionUrl;
     saveUsers(users, usersPath);
     state.supportChatIds.delete(String(chatId));
     state.pendingReviews.delete(String(chatId));
     saveSupportState(state, statePath);
     await sendReply(token, chatId, {
-      text: `Пробный период на 1 час активирован до ${new Date(user.trialExpiresAt).toLocaleString("ru-RU")}.\n\nАвтоматическая выдача VPN-конфигурации пока не подключена. Напишите в поддержку, чтобы получить данные для подключения.`,
+      text: `Пробный период на 1 час активирован до ${new Date(user.trialExpiresAt).toLocaleString("ru-RU")}!`,
       reply_markup: mainKeyboard(false),
     });
+    await sendSubscriptionDetails(token, chatId, user.vpnSubscriptionUrl);
+    return;
+  }
+
+  if (!isAdmin && ["/connect", "подключить vpn"].includes(normalizedText)) {
+    const user = users.get(senderId);
+    const hasActiveTrial = user?.vpnSubscriptionUrl && isTrialActive(user);
+    if (hasActiveTrial) {
+      await sendSubscriptionDetails(token, chatId, user.vpnSubscriptionUrl);
+    } else {
+      await sendReply(token, chatId, {
+        text: user?.trialStartedAt
+          ? `Пробный период завершился${user.trialExpiresAt ? ` ${new Date(user.trialExpiresAt).toLocaleString("ru-RU")}` : ""}. Чтобы продолжить пользоваться VPN, выберите тариф в разделе «Тарифы».`
+          : "Активной VPN-подписки нет. Получите доступ через кнопку «Пробный период — 1 час» или обратитесь в поддержку.",
+        reply_markup: mainKeyboard(false),
+      });
+    }
     return;
   }
 
@@ -490,4 +558,67 @@ async function handleUpdate(
   }
 }
 
-module.exports = { handleUpdate };
+async function notifyExpiredTrials(token, users, usersPath = USERS_PATH, now = Date.now()) {
+  let changed = false;
+  let notified = 0;
+
+  for (const user of users.values()) {
+    const expiresAt = Date.parse(user.trialExpiresAt || "");
+    if (
+      !user.trialStartedAt
+      || !Number.isFinite(expiresAt)
+      || expiresAt > now
+      || user.trialExpiryNotifiedAt
+      || user.subscriptionActive
+      || user.blocked
+    ) {
+      continue;
+    }
+
+    try {
+      await sendReply(token, Number(user.chatId), {
+        text: `Ваш пробный период завершился ${new Date(expiresAt).toLocaleString("ru-RU")}. Чтобы продолжить пользоваться VPN, выберите тариф в разделе «Тарифы».`,
+        reply_markup: mainKeyboard(false),
+      });
+      user.trialExpiryNotifiedAt = new Date(now).toISOString();
+      changed = true;
+      notified += 1;
+    } catch (error) {
+      if (/403|blocked|deactivated|chat not found/i.test(error.message)) {
+        user.blocked = true;
+        changed = true;
+      }
+      console.error(`Failed to notify user ${user.id} about trial expiration:`, error.message);
+    }
+  }
+
+  if (changed) {
+    saveUsers(users, usersPath);
+  }
+  return notified;
+}
+
+function cleanupExpiredTrialUsers(users, usersPath = USERS_PATH, now = Date.now()) {
+  const cleanupBefore = now - TRIAL_ACCOUNT_RETENTION_MS;
+  let removed = 0;
+
+  for (const [userId, user] of users) {
+    const expiresAt = Date.parse(user.trialExpiresAt || "");
+    if (
+      user.trialStartedAt
+      && !user.subscriptionActive
+      && Number.isFinite(expiresAt)
+      && expiresAt <= cleanupBefore
+    ) {
+      users.delete(userId);
+      removed += 1;
+    }
+  }
+
+  if (removed > 0) {
+    saveUsers(users, usersPath);
+  }
+  return removed;
+}
+
+module.exports = { cleanupExpiredTrialUsers, handleUpdate, notifyExpiredTrials };

@@ -63,4 +63,31 @@ async function sendDocument(token, chatId, filename, content) {
   return result.result;
 }
 
-module.exports = { sendDocument, sendReply, telegramRequest };
+async function sendPhoto(token, chatId, filename, content, caption = "") {
+  const form = new FormData();
+  form.append("chat_id", String(chatId));
+  form.append("photo", new Blob([content], { type: "image/png" }), filename);
+  if (caption) {
+    form.append("caption", caption);
+  }
+
+  const response = await fetch(`${API_BASE_URL}/bot${token}/sendPhoto`, {
+    method: "POST",
+    body: form,
+  });
+
+  let result;
+  try {
+    result = await response.json();
+  } catch {
+    throw new Error(`Telegram API sendPhoto returned an invalid response (HTTP ${response.status}).`);
+  }
+
+  if (!response.ok || !result.ok) {
+    throw new Error(`Telegram API sendPhoto failed: ${result.description || `HTTP ${response.status}`}`);
+  }
+
+  return result.result;
+}
+
+module.exports = { sendDocument, sendPhoto, sendReply, telegramRequest };

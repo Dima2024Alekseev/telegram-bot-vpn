@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const Database = require("better-sqlite3");
 const { unzipSync } = require("fflate");
 const {
   formatUserList,
@@ -11,6 +12,11 @@ const {
   createUsersXlsx,
   backupDatabase,
   getPaymentUrl,
+  getXuiConfig,
+  createTrialSubscription,
+  notifyExpiredTrials,
+  cleanupExpiredTrialUsers,
+  hasTrialClaim,
   isTrialActive,
   VPN_PLANS,
   getReply,
@@ -41,7 +47,7 @@ test("commands with a bot username are recognized", () => {
 });
 
 test("connection flow does not claim that VPN access was issued", () => {
-  assert.match(getReply("/connect").text, /пока не подключена/);
+  assert.match(getReply("/connect").text, /активной vpn-подписки нет/i);
 });
 
 test("reply keyboard labels open their corresponding sections", () => {
@@ -57,7 +63,7 @@ test("reply keyboard labels open their corresponding sections", () => {
   assert.match(plans.text, /Выберите тариф/);
   assert.deepEqual(plans.reply_markup.keyboard.flat().map((button) => button.text), VPN_PLANS.map((plan) => plan.label).concat("↩️ Назад"));
   assert.deepEqual(plans.reply_markup.keyboard.map((row) => row.length), [2, 2, 1]);
-  assert.match(getReply("🔐 Подключить VPN").text, /VPN-конфигурации пока не подключена/);
+  assert.match(getReply("🔐 Подключить VPN").text, /активной vpn-подписки нет/i);
   assert.match(getReply("💬 Поддержка").text, /оба администратора/);
   assert.match(getReply("⭐ Оставить отзыв").text, /Напишите отзыв/);
 });
@@ -178,14 +184,63 @@ test("user can activate the one-hour trial only once and it is saved", async (t)
   const statePath = path.join(directory, "support-state.json");
   const usersPath = path.join(directory, "users.json");
   const originalFetch = global.fetch;
+  const xuiEnvironment = [
+    "XUI_BASE_URL",
+    "XUI_USERNAME",
+    "XUI_PASSWORD",
+    "XUI_INBOUND_ID",
+    "XUI_SUBSCRIPTION_BASE_URL",
+  ];
+  const originalXuiEnvironment = Object.fromEntries(
+    xuiEnvironment.map((name) => [name, process.env[name]]),
+  );
   const calls = [];
+  const panelCalls = [];
+  const photoCalls = [];
   t.after(() => {
     global.fetch = originalFetch;
+    for (const [name, value] of Object.entries(originalXuiEnvironment)) {
+      if (value === undefined) {
+        delete process.env[name];
+      } else {
+        process.env[name] = value;
+      }
+    }
     fs.rmSync(directory, { recursive: true, force: true });
   });
+  Object.assign(process.env, {
+    XUI_BASE_URL: "http://panel.example.test/secret/",
+    XUI_USERNAME: "test-user",
+    XUI_PASSWORD: "test-password",
+    XUI_INBOUND_ID: "7",
+    XUI_SUBSCRIPTION_BASE_URL: "https://vpn.example.test/sub",
+  });
   global.fetch = async (url, options) => {
+    if (String(url).endsWith("/sendPhoto")) {
+      photoCalls.push(options.body);
+      return new Response(JSON.stringify({ ok: true, result: { message_id: photoCalls.length } }));
+    }
+    if (String(url).endsWith("/csrf-token")) {
+      const token = panelCalls.filter((call) => call.stage === "csrf-token").length === 0
+        ? "csrf-before-login"
+        : "csrf-after-login";
+      panelCalls.push({ stage: "csrf-token", url: String(url), options });
+      return new Response(JSON.stringify({ success: true, obj: token }), token === "csrf-before-login"
+        ? { headers: { "set-cookie": "3x-ui=csrf-session; Path=/" } }
+        : undefined);
+    }
+    if (String(url).endsWith("/login")) {
+      panelCalls.push({ stage: "login", url: String(url), options });
+      return new Response(JSON.stringify({ success: true }), {
+        headers: { "set-cookie": "3x-ui=authenticated-session; Path=/" },
+      });
+    }
+    if (String(url).endsWith("/panel/api/clients/add")) {
+      panelCalls.push({ stage: "addClient", url: String(url), options, payload: JSON.parse(options.body) });
+      return new Response(JSON.stringify({ success: true }));
+    }
     calls.push(JSON.parse(options.body));
-    return { ok: true, json: async () => ({ ok: true, result: { message_id: calls.length } }) };
+    return new Response(JSON.stringify({ ok: true, result: { message_id: calls.length } }));
   };
   const users = new Map();
   const state = { routes: new Map(), supportChatIds: new Set(), pendingBroadcasts: new Map() };
@@ -213,9 +268,35 @@ test("user can activate the one-hour trial only once and it is saved", async (t)
   assert.equal(expiresAt - startedAt, 60 * 60 * 1000);
   assert.equal(isTrialActive(users.get("123456"), startedAt), true);
   assert.equal(isTrialActive(users.get("123456"), expiresAt), false);
-  assert.equal(loadUsers(usersPath).get("123456").trialExpiresAt, users.get("123456").trialExpiresAt);
+  const savedUser = loadUsers(usersPath).get("123456");
+  assert.equal(savedUser.trialExpiresAt, users.get("123456").trialExpiresAt);
+  assert.equal(savedUser.vpnSubscriptionUrl, users.get("123456").vpnSubscriptionUrl);
+  assert.deepEqual(panelCalls.map((call) => call.stage), ["csrf-token", "login", "csrf-token", "addClient"]);
+  assert.equal(panelCalls[0].url, "http://panel.example.test/secret/csrf-token");
+  assert.equal(panelCalls[1].url, "http://panel.example.test/secret/login");
+  assert.equal(panelCalls[1].options.headers["X-CSRF-Token"], "csrf-before-login");
+  assert.equal(panelCalls[1].options.headers.cookie, "3x-ui=csrf-session");
+  assert.equal(panelCalls[2].options.headers.cookie, "3x-ui=authenticated-session");
+  assert.equal(panelCalls[3].url, "http://panel.example.test/secret/panel/api/clients/add");
+  assert.equal(panelCalls[3].options.headers["X-CSRF-Token"], "csrf-after-login");
+  assert.equal(panelCalls[3].options.headers.cookie, "3x-ui=authenticated-session");
+  assert.deepEqual(panelCalls[3].payload.inboundIds, [7]);
+  const client = panelCalls[3].payload.client;
+  assert.equal(client.tgId, 123456);
+  assert.equal(client.expiryTime, expiresAt);
+  assert.equal(client.enable, true);
+  assert.match(users.get("123456").vpnSubscriptionUrl, /^https:\/\/vpn\.example\.test\/sub\/[0-9a-f-]+$/);
   assert.match(calls[0].text, /Пробный период на 1 час активирован/);
-  assert.match(calls[0].text, /Автоматическая выдача VPN-конфигурации пока не подключена/);
+  assert.match(calls[1].text, /скопируйте в буфер обмена и вставьте в приложение Happ, Incy, V2toRay или Karing/i);
+  assert.match(calls[1].text, new RegExp(users.get("123456").vpnSubscriptionUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  assert.equal(photoCalls.length, 1);
+  assert.equal(photoCalls[0].get("caption"), "QR-код ссылки подписки");
+  const qrPhoto = photoCalls[0].get("photo");
+  assert.equal(qrPhoto.type, "image/png");
+  assert.deepEqual(
+    [...new Uint8Array(await qrPhoto.arrayBuffer()).slice(0, 8)],
+    [137, 80, 78, 71, 13, 10, 26, 10],
+  );
 
   await handleUpdate(
     "test",
@@ -226,9 +307,552 @@ test("user can activate the one-hour trial only once and it is saved", async (t)
     users,
     usersPath,
   );
-  assert.match(calls[1].text, /уже активирован/);
+  assert.match(calls[2].text, /скопируйте в буфер обмена/i);
+  assert.match(calls[2].text, new RegExp(users.get("123456").vpnSubscriptionUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  assert.equal(photoCalls.length, 2);
   assert.equal(users.get("123456").trialStartedAt, new Date(startedAt).toISOString());
+  assert.equal(panelCalls.filter((call) => call.stage === "addClient").length, 1);
   assert.equal(formatUserList(users, 1, true).total, 1);
+
+  await handleUpdate(
+    "test",
+    { ...trialUpdate(3), message: { ...trialUpdate(3).message, text: "/connect" } },
+    new Set(["111111", "222222"]),
+    state,
+    statePath,
+    users,
+    usersPath,
+  );
+  assert.match(calls[3].text, /скопируйте в буфер обмена/i);
+  assert.match(calls[3].text, new RegExp(users.get("123456").vpnSubscriptionUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  assert.equal(photoCalls.length, 3);
+});
+
+test("expired trials notify once after expiry and persist the notification", async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "vpn-trial-expiry-notification-test-"));
+  const usersPath = path.join(directory, "users.sqlite");
+  const originalFetch = global.fetch;
+  const messages = [];
+  t.after(() => {
+    global.fetch = originalFetch;
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  const expiresAt = "2026-12-08T12:00:00.000Z";
+  const users = new Map([[
+    "123456",
+    {
+      id: "123456",
+      chatId: "123456",
+      trialStartedAt: "2026-12-08T11:00:00.000Z",
+      trialExpiresAt: expiresAt,
+      trialExpiryNotifiedAt: null,
+      subscriptionActive: false,
+    },
+  ]]);
+  saveUsers(users, usersPath);
+  global.fetch = async (url, options) => {
+    messages.push(JSON.parse(options.body));
+    return new Response(JSON.stringify({ ok: true, result: { message_id: messages.length } }));
+  };
+
+  assert.equal(await notifyExpiredTrials("test", users, usersPath, Date.parse(expiresAt) - 1), 0);
+  assert.equal(messages.length, 0);
+  assert.equal(await notifyExpiredTrials("test", users, usersPath, Date.parse(expiresAt) + 1), 1);
+  assert.equal(messages.length, 1);
+  assert.match(messages[0].text, /пробный период завершился/i);
+  assert.match(messages[0].text, /выберите тариф/i);
+  assert.ok(loadUsers(usersPath).get("123456").trialExpiryNotifiedAt);
+  assert.equal(await notifyExpiredTrials("test", loadUsers(usersPath), usersPath, Date.parse(expiresAt) + 60_000), 0);
+  assert.equal(messages.length, 1);
+});
+
+test("trial users are cleaned up after ten hours without allowing another trial", async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "vpn-trial-retention-test-"));
+  const databasePath = path.join(directory, "users.sqlite");
+  const originalFetch = global.fetch;
+  let reply;
+  t.after(() => {
+    global.fetch = originalFetch;
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  const now = Date.now();
+  const userWithTrial = (id, expiredHoursAgo, subscriptionActive = false) => {
+    const trialExpiresAt = new Date(now - expiredHoursAgo * 60 * 60 * 1000).toISOString();
+    return {
+      id,
+      chatId: id,
+      firstSeenAt: new Date(now - 24 * 60 * 60 * 1000).toISOString(),
+      lastSeenAt: new Date(now).toISOString(),
+      trialStartedAt: new Date(Date.parse(trialExpiresAt) - 60 * 60 * 1000).toISOString(),
+      trialExpiresAt,
+      subscriptionActive,
+    };
+  };
+  const expiredUserId = "expired-user";
+  const users = new Map([
+    [expiredUserId, userWithTrial(expiredUserId, 11)],
+    ["recent-user", userWithTrial("recent-user", 9)],
+    ["paid-user", userWithTrial("paid-user", 11, true)],
+    ["never-trial-user", { id: "never-trial-user", chatId: "never-trial-user" }],
+  ]);
+  saveUsers(users, databasePath);
+
+  assert.equal(cleanupExpiredTrialUsers(users, databasePath, now), 1);
+  const remaining = loadUsers(databasePath);
+  assert.equal(remaining.has(expiredUserId), false);
+  assert.equal(remaining.has("recent-user"), true);
+  assert.equal(remaining.has("paid-user"), true);
+  assert.equal(remaining.has("never-trial-user"), true);
+  assert.equal(hasTrialClaim(expiredUserId, databasePath), true);
+
+  global.fetch = async (url, options) => {
+    reply = JSON.parse(options.body);
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }));
+  };
+  await handleUpdate(
+    "test",
+    {
+      message: {
+        message_id: 1,
+        from: { id: expiredUserId },
+        chat: { id: expiredUserId, type: "private" },
+        text: "🎁 Пробный период — 1 час",
+      },
+    },
+    new Set(["111111", "222222"]),
+    { routes: new Map(), supportChatIds: new Set(), pendingBroadcasts: new Map() },
+    databasePath,
+    remaining,
+    databasePath,
+  );
+  assert.match(reply.text, /уже использовали пробный период/i);
+});
+
+test("trial button explains that an expired trial cannot be activated again", async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "vpn-expired-trial-button-test-"));
+  const statePath = path.join(directory, "state.sqlite");
+  const usersPath = path.join(directory, "users.sqlite");
+  const originalFetch = global.fetch;
+  let reply;
+  t.after(() => {
+    global.fetch = originalFetch;
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  global.fetch = async (url, options) => {
+    reply = JSON.parse(options.body);
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }));
+  };
+  const trialStartedAt = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+  const trialExpiresAt = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+  const users = new Map([[
+    "123456",
+    {
+      id: "123456",
+      chatId: "123456",
+      trialStartedAt,
+      trialExpiresAt,
+      trialExpiryNotifiedAt: new Date(Date.parse(trialExpiresAt) + 1).toISOString(),
+      subscriptionActive: false,
+      vpnClientId: "client-id",
+      vpnSubscriptionUrl: "http://vpn.example.test/sub/id",
+    },
+  ]]);
+
+  await handleUpdate(
+    "test",
+    {
+      message: {
+        message_id: 1,
+        from: { id: 123456 },
+        chat: { id: 123456, type: "private" },
+        text: "🎁 Пробный период — 1 час",
+      },
+    },
+    new Set(["111111", "222222"]),
+    { routes: new Map(), supportChatIds: new Set(), pendingBroadcasts: new Map() },
+    statePath,
+    users,
+    usersPath,
+  );
+
+  assert.match(reply.text, /пробный период завершился/i);
+  assert.match(reply.text, /доступен один раз/i);
+  assert.match(reply.text, /выберите тариф/i);
+  assert.equal(reply.reply_markup.keyboard.length, 3);
+});
+
+test("3x-ui accepts HTTP for panel and subscription URLs", (t) => {
+  const names = [
+    "XUI_BASE_URL",
+    "XUI_USERNAME",
+    "XUI_PASSWORD",
+    "XUI_INBOUND_ID",
+    "XUI_SUBSCRIPTION_BASE_URL",
+  ];
+  const originalValues = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  t.after(() => {
+    for (const [name, value] of Object.entries(originalValues)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  Object.assign(process.env, {
+    XUI_BASE_URL: "http://panel.example.test/private-path/",
+    XUI_USERNAME: "test-user",
+    XUI_PASSWORD: "test-password",
+    XUI_INBOUND_ID: "7",
+    XUI_SUBSCRIPTION_BASE_URL: "http://vpn.example.test:2096/sub",
+  });
+
+  assert.equal(getXuiConfig().panelUrl.protocol, "http:");
+  assert.equal(getXuiConfig().subscriptionBaseUrl, "http://vpn.example.test:2096/sub");
+});
+
+test("3x-ui errors identify the failing request without exposing response bodies", async (t) => {
+  const names = [
+    "XUI_BASE_URL",
+    "XUI_USERNAME",
+    "XUI_PASSWORD",
+    "XUI_INBOUND_ID",
+    "XUI_SUBSCRIPTION_BASE_URL",
+  ];
+  const originalValues = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  const originalFetch = global.fetch;
+  let failingStage = "login";
+  t.after(() => {
+    global.fetch = originalFetch;
+    for (const [name, value] of Object.entries(originalValues)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  Object.assign(process.env, {
+    XUI_BASE_URL: "http://panel.example.test/private-path/",
+    XUI_USERNAME: "test-user",
+    XUI_PASSWORD: "sensitive-password",
+    XUI_INBOUND_ID: "7",
+    XUI_SUBSCRIPTION_BASE_URL: "http://vpn.example.test:2096/sub",
+  });
+  global.fetch = async (url) => {
+    if (String(url).endsWith("/csrf-token")) {
+      return new Response(JSON.stringify({ success: true, obj: "csrf-test-token" }));
+    }
+    if (failingStage === "login" && String(url).endsWith("/login")) {
+      return new Response("<html>forbidden sensitive-response-marker</html>", {
+        status: 403,
+        headers: { "content-type": "text/html" },
+      });
+    }
+    if (String(url).endsWith("/login")) {
+      return new Response(JSON.stringify({ success: true }), {
+        headers: { "set-cookie": "3x-ui=sensitive-session; Path=/" },
+      });
+    }
+    return new Response("<html>forbidden sensitive-response-marker</html>", {
+      status: 403,
+      headers: { "content-type": "text/html" },
+    });
+  };
+
+  await assert.rejects(
+    createTrialSubscription({ id: "123456" }, new Date(Date.now() + 60_000).toISOString()),
+    (error) => {
+      assert.match(error.message, /3x-ui login returned a non-JSON response \(HTTP 403; content-type text\/html\)/);
+      assert.doesNotMatch(error.message, /sensitive-response-marker|sensitive-password|sensitive-session/);
+      return true;
+    },
+  );
+
+  failingStage = "addClient";
+  await assert.rejects(
+    createTrialSubscription({ id: "123456" }, new Date(Date.now() + 60_000).toISOString()),
+    (error) => {
+      assert.match(error.message, /3x-ui addClient returned a non-JSON response \(HTTP 403; content-type text\/html\)/);
+      assert.doesNotMatch(error.message, /sensitive-response-marker|sensitive-password|sensitive-session/);
+      return true;
+    },
+  );
+});
+
+test("3x-ui JSON failures include a short server reason", async (t) => {
+  const names = [
+    "XUI_BASE_URL",
+    "XUI_USERNAME",
+    "XUI_PASSWORD",
+    "XUI_INBOUND_ID",
+    "XUI_SUBSCRIPTION_BASE_URL",
+  ];
+  const originalValues = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  const originalFetch = global.fetch;
+  t.after(() => {
+    global.fetch = originalFetch;
+    for (const [name, value] of Object.entries(originalValues)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  Object.assign(process.env, {
+    XUI_BASE_URL: "http://panel.example.test/private-path/",
+    XUI_USERNAME: "test-user",
+    XUI_PASSWORD: "test-password",
+    XUI_INBOUND_ID: "7",
+    XUI_SUBSCRIPTION_BASE_URL: "http://vpn.example.test:2096/sub",
+  });
+  global.fetch = async (url) => {
+    const requestUrl = String(url);
+    if (requestUrl.endsWith("/csrf-token")) {
+      return new Response(JSON.stringify({ success: true, obj: "csrf-token" }));
+    }
+    if (requestUrl.endsWith("/login")) {
+      return new Response(JSON.stringify({ success: true }));
+    }
+    return new Response(JSON.stringify({ success: false, msg: "client record not found\nretry later" }));
+  };
+
+  await assert.rejects(
+    createTrialSubscription({
+      id: "123456",
+      vpnClientId: "existing-client-id",
+      vpnSubscriptionUrl: "http://vpn.example.test:2096/old-path/existing-sub-id",
+    }, new Date(Date.now() + 60_000).toISOString()),
+    /3x-ui updateClient failed \(HTTP 200\): client record not found retry later\./,
+  );
+});
+
+test("3x-ui falls back to the legacy addClient endpoint when the modern route is missing", async (t) => {
+  const names = [
+    "XUI_BASE_URL",
+    "XUI_USERNAME",
+    "XUI_PASSWORD",
+    "XUI_INBOUND_ID",
+    "XUI_SUBSCRIPTION_BASE_URL",
+  ];
+  const originalValues = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  const originalFetch = global.fetch;
+  const calls = [];
+  t.after(() => {
+    global.fetch = originalFetch;
+    for (const [name, value] of Object.entries(originalValues)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  Object.assign(process.env, {
+    XUI_BASE_URL: "http://panel.example.test/private-path/",
+    XUI_USERNAME: "test-user",
+    XUI_PASSWORD: "test-password",
+    XUI_INBOUND_ID: "7",
+    XUI_SUBSCRIPTION_BASE_URL: "http://vpn.example.test:2096/sub",
+  });
+  global.fetch = async (url, options) => {
+    const requestUrl = String(url);
+    calls.push({ url: requestUrl, options });
+    if (requestUrl.endsWith("/csrf-token")) {
+      return new Response(JSON.stringify({ success: true, obj: "csrf-token" }));
+    }
+    if (requestUrl.endsWith("/login")) {
+      return new Response(JSON.stringify({ success: true }));
+    }
+    if (requestUrl.endsWith("/panel/api/clients/add")) {
+      return new Response("", { status: 404 });
+    }
+    if (requestUrl.endsWith("/panel/api/inbounds/addClient")) {
+      return new Response(JSON.stringify({ success: true }));
+    }
+    throw new Error("Unexpected request route");
+  };
+
+  const subscription = await createTrialSubscription(
+    { id: "123456" },
+    new Date(Date.now() + 60_000).toISOString(),
+  );
+
+  assert.match(subscription.clientId, /^[0-9a-f-]{36}$/);
+  assert.equal(calls.at(-2).url, "http://panel.example.test/private-path/panel/api/clients/add");
+  assert.equal(calls.at(-1).url, "http://panel.example.test/private-path/panel/api/inbounds/addClient");
+  const legacyPayload = JSON.parse(calls.at(-1).options.body);
+  assert.equal(legacyPayload.id, 7);
+  assert.equal(JSON.parse(legacyPayload.settings).clients[0].tgId, "123456");
+});
+
+test("3x-ui updates a saved client expiry and applies the current subscription base", async (t) => {
+  const names = [
+    "XUI_BASE_URL",
+    "XUI_USERNAME",
+    "XUI_PASSWORD",
+    "XUI_INBOUND_ID",
+    "XUI_SUBSCRIPTION_BASE_URL",
+  ];
+  const originalValues = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  const originalFetch = global.fetch;
+  let updatePayload;
+  t.after(() => {
+    global.fetch = originalFetch;
+    for (const [name, value] of Object.entries(originalValues)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  Object.assign(process.env, {
+    XUI_BASE_URL: "http://panel.example.test/private-path/",
+    XUI_USERNAME: "test-user",
+    XUI_PASSWORD: "test-password",
+    XUI_INBOUND_ID: "7",
+    XUI_SUBSCRIPTION_BASE_URL: "http://vpn.example.test:2096/new-sub-path",
+  });
+  global.fetch = async (url, options) => {
+    const requestUrl = String(url);
+    if (requestUrl.endsWith("/csrf-token")) {
+      return new Response(JSON.stringify({ success: true, obj: "csrf-token" }));
+    }
+    if (requestUrl.endsWith("/login")) {
+      return new Response(JSON.stringify({ success: true }));
+    }
+    if (requestUrl.endsWith("/panel/api/clients/update/tg-123456-trial")) {
+      updatePayload = JSON.parse(options.body);
+      return new Response(JSON.stringify({ success: true }));
+    }
+    throw new Error("Unexpected request route");
+  };
+
+  const expectedExpiry = Date.now() + 60_000;
+  const result = await createTrialSubscription({
+    id: "123456",
+    vpnClientId: "existing-client-id",
+    vpnSubscriptionUrl: "http://vpn.example.test:2096/old-path/existing-sub-id",
+  }, new Date(expectedExpiry).toISOString());
+
+  assert.deepEqual(updatePayload, {
+    email: "tg-123456-trial",
+    expiryTime: expectedExpiry,
+    enable: true,
+  });
+  assert.equal(result.clientId, "existing-client-id");
+  assert.equal(result.subscriptionUrl, "http://vpn.example.test:2096/new-sub-path/existing-sub-id");
+});
+
+test("new users receive distinct 3x-ui client and subscription identities", async (t) => {
+  const names = [
+    "XUI_BASE_URL",
+    "XUI_USERNAME",
+    "XUI_PASSWORD",
+    "XUI_INBOUND_ID",
+    "XUI_SUBSCRIPTION_BASE_URL",
+  ];
+  const originalValues = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  const originalFetch = global.fetch;
+  const createdClients = [];
+  t.after(() => {
+    global.fetch = originalFetch;
+    for (const [name, value] of Object.entries(originalValues)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  Object.assign(process.env, {
+    XUI_BASE_URL: "http://panel.example.test/private-path/",
+    XUI_USERNAME: "test-user",
+    XUI_PASSWORD: "test-password",
+    XUI_INBOUND_ID: "7",
+    XUI_SUBSCRIPTION_BASE_URL: "http://vpn.example.test:2096/sub",
+  });
+  global.fetch = async (url, options) => {
+    const requestUrl = String(url);
+    if (requestUrl.endsWith("/csrf-token")) {
+      return new Response(JSON.stringify({ success: true, obj: "csrf-token" }));
+    }
+    if (requestUrl.endsWith("/login")) {
+      return new Response(JSON.stringify({ success: true }));
+    }
+    if (requestUrl.endsWith("/panel/api/clients/add")) {
+      createdClients.push(JSON.parse(options.body).client);
+      return new Response(JSON.stringify({ success: true }));
+    }
+    throw new Error("Unexpected request route");
+  };
+
+  const first = await createTrialSubscription(
+    { id: "first-user" },
+    new Date(Date.now() + 60_000).toISOString(),
+  );
+  const second = await createTrialSubscription(
+    { id: "second-user" },
+    new Date(Date.now() + 60_000).toISOString(),
+  );
+
+  assert.notEqual(first.clientId, second.clientId);
+  assert.notEqual(first.subscriptionUrl, second.subscriptionUrl);
+  assert.notEqual(createdClients[0].subId, createdClients[1].subId);
+  assert.notEqual(createdClients[0].email, createdClients[1].email);
+});
+
+test("failed 3x-ui provisioning does not consume the trial", async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "vpn-trial-failure-test-"));
+  const statePath = path.join(directory, "support-state.sqlite");
+  const usersPath = path.join(directory, "users.sqlite");
+  const originalFetch = global.fetch;
+  const xuiEnvironment = [
+    "XUI_BASE_URL",
+    "XUI_USERNAME",
+    "XUI_PASSWORD",
+    "XUI_INBOUND_ID",
+    "XUI_SUBSCRIPTION_BASE_URL",
+  ];
+  const originalXuiEnvironment = Object.fromEntries(
+    xuiEnvironment.map((name) => [name, process.env[name]]),
+  );
+  const replies = [];
+  t.after(() => {
+    global.fetch = originalFetch;
+    for (const [name, value] of Object.entries(originalXuiEnvironment)) {
+      if (value === undefined) {
+        delete process.env[name];
+      } else {
+        process.env[name] = value;
+      }
+    }
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  Object.assign(process.env, {
+    XUI_BASE_URL: "https://panel.example.test/",
+    XUI_USERNAME: "test-user",
+    XUI_PASSWORD: "test-password",
+    XUI_INBOUND_ID: "7",
+    XUI_SUBSCRIPTION_BASE_URL: "https://vpn.example.test/sub",
+  });
+  global.fetch = async (url, options) => {
+    if (String(url).endsWith("/csrf-token")) {
+      return new Response(JSON.stringify({ success: true, obj: "csrf-test-token" }));
+    }
+    if (String(url).endsWith("/login")) {
+      return new Response(JSON.stringify({ success: false, msg: "panel unavailable" }), { status: 503 });
+    }
+    replies.push(JSON.parse(options.body));
+    return new Response(JSON.stringify({ ok: true, result: { message_id: replies.length } }));
+  };
+  const users = new Map();
+  const update = {
+    message: {
+      message_id: 1,
+      from: { id: 123456 },
+      chat: { id: 123456, type: "private" },
+      text: "🎁 Пробный период — 1 час",
+    },
+  };
+
+  await handleUpdate(
+    "test",
+    update,
+    new Set(["111111", "222222"]),
+    { routes: new Map(), supportChatIds: new Set(), pendingBroadcasts: new Map() },
+    statePath,
+    users,
+    usersPath,
+  );
+
+  assert.equal(users.get("123456").trialStartedAt, null);
+  assert.equal(users.get("123456").vpnSubscriptionUrl, null);
+  assert.match(replies[0].text, /Пробный период пока не использован/);
 });
 
 test("admin role is limited to the two configured Telegram IDs", () => {
@@ -930,6 +1554,40 @@ test("broadcast waits for admin confirmation and copies content to registered us
   assert.match(calls.at(-1).payload.text, /Доставлено: 2 из 2/);
   assert.equal(formatUserList(users, 1, true).total, 2);
   assert.match(formatUserList(users, 1, true).text, /бот заблокирован/i);
+});
+
+test("existing SQLite users gain 3x-ui fields without losing records", (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "vpn-sqlite-xui-migration-test-"));
+  const databasePath = path.join(directory, "bot.sqlite");
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const database = new Database(databasePath);
+  database.exec(`
+    CREATE TABLE users (
+      id TEXT PRIMARY KEY,
+      chat_id TEXT NOT NULL,
+      username TEXT NOT NULL DEFAULT '',
+      first_name TEXT NOT NULL DEFAULT '',
+      last_name TEXT NOT NULL DEFAULT '',
+      first_seen_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      subscription_active INTEGER NOT NULL DEFAULT 0,
+      subscription_updated_at TEXT,
+      trial_started_at TEXT,
+      trial_expires_at TEXT,
+      blocked INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO users (id, chat_id, username, first_name, last_name, first_seen_at, last_seen_at)
+    VALUES ('123456', '123456', 'existing', 'Test', 'User', '2026-01-01', '2026-01-02');
+  `);
+  database.close();
+
+  const users = loadUsers(databasePath);
+  const user = users.get("123456");
+  assert.equal(user.username, "existing");
+  user.vpnClientId = "client-id";
+  user.vpnSubscriptionUrl = "https://vpn.example.test/sub/example";
+  saveUsers(users, databasePath);
+  assert.equal(loadUsers(databasePath).get("123456").vpnSubscriptionUrl, user.vpnSubscriptionUrl);
 });
 
 test("legacy JSON data migrates once into the SQLite database without deleting source files", (t) => {

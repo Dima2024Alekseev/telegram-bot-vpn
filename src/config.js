@@ -16,6 +16,7 @@ const REVIEWS_PATH = DATABASE_PATH;
 const USERS_PER_PAGE = 10;
 const REVIEWS_PER_PAGE = 5;
 const TRIAL_DURATION_MS = 60 * 60 * 1000;
+const TRIAL_ACCOUNT_RETENTION_MS = 10 * 60 * 60 * 1000;
 const VPN_PLANS = [
   { id: "24h", title: "24 часа", price: 50, label: "⏱ 24 часа — 50 ₽", paymentEnv: "PAYMENT_URL_24_HOURS" },
   { id: "7d", title: "7 дней", price: 100, label: "📅 7 дней — 100 ₽", paymentEnv: "PAYMENT_URL_7_DAYS" },
@@ -114,6 +115,7 @@ module.exports = {
   REVIEWS_PATH,
   REVIEWS_PER_PAGE,
   SUPPORT_STATE_PATH,
+  TRIAL_ACCOUNT_RETENTION_MS,
   TRIAL_DURATION_MS,
   USERS_PATH,
   USERS_PER_PAGE,
