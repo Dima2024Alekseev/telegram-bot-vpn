@@ -731,6 +731,83 @@ test("3x-ui updates a saved client expiry and applies the current subscription b
   assert.equal(result.subscriptionUrl, "http://vpn.example.test:2096/new-sub-path/existing-sub-id");
 });
 
+test("3x-ui recovers an existing panel client when local trial data was cleared", async (t) => {
+  const names = [
+    "XUI_BASE_URL",
+    "XUI_USERNAME",
+    "XUI_PASSWORD",
+    "XUI_INBOUND_ID",
+    "XUI_SUBSCRIPTION_BASE_URL",
+  ];
+  const originalValues = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  const originalFetch = global.fetch;
+  const calls = [];
+  const expectedExpiry = Date.now() + 60_000;
+  t.after(() => {
+    global.fetch = originalFetch;
+    for (const [name, value] of Object.entries(originalValues)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  Object.assign(process.env, {
+    XUI_BASE_URL: "https://panel.example.test/private-path/",
+    XUI_USERNAME: "test-user",
+    XUI_PASSWORD: "test-password",
+    XUI_INBOUND_ID: "7",
+    XUI_SUBSCRIPTION_BASE_URL: "https://vpn.example.test:2096/new-sub-path",
+  });
+  global.fetch = async (url, options) => {
+    const requestUrl = String(url);
+    if (requestUrl.endsWith("/csrf-token")) {
+      calls.push({ stage: "csrf-token", url: requestUrl });
+      return new Response(JSON.stringify({ success: true, obj: "csrf-token" }));
+    }
+    if (requestUrl.endsWith("/login")) {
+      calls.push({ stage: "login", url: requestUrl });
+      return new Response(JSON.stringify({ success: true }));
+    }
+    if (requestUrl.endsWith("/panel/api/clients/add")) {
+      calls.push({ stage: "add", url: requestUrl, payload: JSON.parse(options.body) });
+      return new Response(JSON.stringify({
+        success: false,
+        msg: "Something went wrong (email already in use: tg-123456-trial)",
+      }));
+    }
+    if (requestUrl.endsWith("/panel/api/clients/get/tg-123456-trial")) {
+      calls.push({ stage: "get", url: requestUrl });
+      return new Response(JSON.stringify({
+        success: true,
+        obj: {
+          client: {
+            id: "client-already-in-panel",
+            email: "tg-123456-trial",
+            subId: "existing-panel-sub-id",
+          },
+          inboundIds: [7],
+        },
+      }));
+    }
+    if (requestUrl.endsWith("/panel/api/clients/update/tg-123456-trial")) {
+      calls.push({ stage: "update", url: requestUrl, payload: JSON.parse(options.body) });
+      return new Response(JSON.stringify({ success: true }));
+    }
+    throw new Error("Unexpected request route");
+  };
+
+  const result = await createTrialSubscription(
+    { id: "123456" },
+    new Date(expectedExpiry).toISOString(),
+  );
+
+  assert.deepEqual(calls.map((call) => call.stage), ["csrf-token", "login", "csrf-token", "add", "get", "update"]);
+  assert.equal(calls.at(-1).payload.email, "tg-123456-trial");
+  assert.equal(calls.at(-1).payload.expiryTime, expectedExpiry);
+  assert.equal(calls.at(-1).payload.enable, true);
+  assert.equal(result.clientId, "client-already-in-panel");
+  assert.equal(result.subscriptionUrl, "https://vpn.example.test:2096/new-sub-path/existing-panel-sub-id");
+});
+
 test("new users receive distinct 3x-ui client and subscription identities", async (t) => {
   const names = [
     "XUI_BASE_URL",

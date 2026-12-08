@@ -48,7 +48,12 @@ function parseUrl(value, name, allowedProtocols) {
   return url;
 }
 
-async function requestJson(url, options, stage, { allowNotFound = false } = {}) {
+async function requestJson(
+  url,
+  options,
+  stage,
+  { allowNotFound = false, allowFailure = false } = {},
+) {
   const response = await fetch(url, { ...options, signal: AbortSignal.timeout(15000) });
   if (allowNotFound && response.status === 404) {
     return { result: null, response, notFound: true };
@@ -62,13 +67,58 @@ async function requestJson(url, options, stage, { allowNotFound = false } = {}) 
       `3x-ui ${stage} returned a non-JSON response (HTTP ${response.status}; content-type ${contentType}).`,
     );
   }
-  if (!response.ok || result?.success === false) {
+  if ((!response.ok || result?.success === false) && !allowFailure) {
     const detail = typeof result?.msg === "string"
       ? result.msg.replace(/[\r\n\t]+/g, " ").trim().slice(0, 160)
       : "";
     throw new Error(`3x-ui ${stage} failed (HTTP ${response.status})${detail ? `: ${detail}` : ""}.`);
   }
   return { result, response };
+}
+
+async function updateExistingClient(email, expiryTime, clientCsrf, config) {
+  const updateClientUrl = new URL(
+    `panel/api/clients/update/${encodeURIComponent(email)}`,
+    config.panelUrl,
+  );
+  await requestJson(updateClientUrl, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "X-CSRF-Token": clientCsrf.token,
+      ...(clientCsrf.cookie ? { cookie: clientCsrf.cookie } : {}),
+    },
+    body: JSON.stringify({ email, expiryTime, enable: true }),
+  }, "updateClient");
+}
+
+async function findExistingClient(email, clientCsrf, config) {
+  const getClientUrl = new URL(
+    `panel/api/clients/get/${encodeURIComponent(email)}`,
+    config.panelUrl,
+  );
+  const { result, response, notFound } = await requestJson(getClientUrl, {
+    method: "GET",
+    headers: clientCsrf.cookie ? { cookie: clientCsrf.cookie } : {},
+  }, "getClient", { allowNotFound: true, allowFailure: true });
+  if (notFound) {
+    return null;
+  }
+  if (!response.ok) {
+    throw new Error(`3x-ui getClient failed (HTTP ${response.status}).`);
+  }
+  if (result?.success === false) {
+    if (/not found|record not found/i.test(result.msg || "")) {
+      return null;
+    }
+    throw new Error(`3x-ui getClient failed (HTTP ${response.status}).`);
+  }
+
+  const existingClient = result?.obj?.client || result?.obj;
+  if (!existingClient || typeof existingClient.subId !== "string" || !existingClient.subId) {
+    return null;
+  }
+  return existingClient;
 }
 
 function mergeSessionCookies(previousCookie, response) {
@@ -147,15 +197,7 @@ async function createTrialSubscription(user, expiresAt) {
   };
 
   if (reusingClient) {
-    const updateClientUrl = new URL(
-      `panel/api/clients/update/${encodeURIComponent(client.email)}`,
-      config.panelUrl,
-    );
-    await requestJson(updateClientUrl, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ email: client.email, expiryTime, enable: true }),
-    }, "updateClient");
+    await updateExistingClient(client.email, expiryTime, clientCsrf, config);
     return {
       clientId,
       subscriptionUrl: `${config.subscriptionBaseUrl}/${subId}`,
@@ -163,11 +205,27 @@ async function createTrialSubscription(user, expiresAt) {
   }
 
   const addClientUrl = new URL("panel/api/clients/add", config.panelUrl);
-  const addClientResult = await requestJson(addClientUrl, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ client, inboundIds: [config.inboundId] }),
-  }, "addClient", { allowNotFound: true });
+  let addClientResult;
+  try {
+    addClientResult = await requestJson(addClientUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ client, inboundIds: [config.inboundId] }),
+    }, "addClient", { allowNotFound: true });
+  } catch (error) {
+    if (!/email already in use/i.test(error.message)) {
+      throw error;
+    }
+    const existingClient = await findExistingClient(client.email, clientCsrf, config);
+    if (!existingClient) {
+      throw error;
+    }
+    await updateExistingClient(client.email, expiryTime, clientCsrf, config);
+    return {
+      clientId: existingClient.id || existingClient.uuid || clientId,
+      subscriptionUrl: `${config.subscriptionBaseUrl}/${existingClient.subId}`,
+    };
+  }
 
   if (addClientResult.notFound) {
     const legacyAddClientUrl = new URL("panel/api/inbounds/addClient", config.panelUrl);
